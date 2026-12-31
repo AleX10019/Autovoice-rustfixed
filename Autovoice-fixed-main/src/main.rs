@@ -1,8 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{env, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+const REJOIN_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct AccountConfig {
@@ -111,114 +113,186 @@ async fn run_gateway(
     let seq = Arc::new(Mutex::new(None::<u64>));
     let mut hb_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut my_user_id: Option<String> = None;
+    let mut my_session_id: Option<String> = None;
+    let mut rejoin_at: Option<Instant> = None;
 
-    while let Some(msg) = read.next().await {
-        let msg = msg?;
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(frame) => {
-                println!("[Acc #{}] Gateway đóng kết nối: {:?}", cfg.index, frame);
-                break;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_message = Instant::now();
+    let mut silence_limit = Duration::from_secs(90);
+
+    let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+        loop {
+            let msg = tokio::select! {
+                msg = read.next() => match msg {
+                    Some(msg) => msg?,
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    if last_message.elapsed() > silence_limit {
+                        println!("[Acc #{}] Gateway không phản hồi, kết nối lại.", cfg.index);
+                        break;
+                    }
+                    if rejoin_at.is_some_and(|at| Instant::now() >= at) {
+                        rejoin_at = None;
+                        send_voice_state(&write, cfg).await?;
+                        println!(
+                            "[Acc #{}] Đã gửi lại yêu cầu vào kênh voice {} (Server: {})",
+                            cfg.index, cfg.channel_id, cfg.guild_id
+                        );
+                    }
+                    continue;
+                }
+            };
+            last_message = Instant::now();
+
+            let text = match msg {
+                Message::Text(t) => t,
+                Message::Close(frame) => {
+                    println!("[Acc #{}] Gateway đóng kết nối: {:?}", cfg.index, frame);
+                    break;
+                }
+                _ => continue,
+            };
+
+            let payload: Value = serde_json::from_str(&text)?;
+            if let Some(s) = payload["s"].as_u64() {
+                *seq.lock().await = Some(s);
             }
-            _ => continue,
-        };
 
-        let payload: Value = serde_json::from_str(&text)?;
-        if let Some(s) = payload["s"].as_u64() {
-            *seq.lock().await = Some(s);
-        }
+            match payload["op"].as_u64() {
+                // Opcode 10: Hello -> Bắt đầu Heartbeat và gửi Identify đầy đủ giống client web
+                Some(10) => {
+                    if let Some(handle) = hb_task.take() {
+                        handle.abort();
+                    }
 
-        match payload["op"].as_u64() {
-            // Opcode 10: Hello -> Bắt đầu Heartbeat và gửi Identify
-            Some(10) => {
-                if let Some(handle) = hb_task.take() {
-                    handle.abort();
+                    let interval_ms = payload["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
+                    silence_limit = Duration::from_millis(interval_ms * 2);
+                    let write_hb = Arc::clone(&write);
+                    let seq_hb = Arc::clone(&seq);
+
+                    hb_task = Some(tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+                        loop {
+                            ticker.tick().await;
+                            let current_seq = *seq_hb.lock().await;
+                            let hb = json!({ "op": 1, "d": current_seq }).to_string();
+                            if write_hb.lock().await.send(Message::Text(hb)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+
+                    let identify = json!({
+                        "op": 2,
+                        "d": {
+                            "token": cfg.token,
+                            "capabilities": 16381,
+                            "properties": {
+                                "os": "Windows",
+                                "browser": "Chrome",
+                                "device": ""
+                            },
+                            "presence": {
+                                "status": "online",
+                                "since": 0,
+                                "activities": [],
+                                "afk": false
+                            },
+                            "compress": false
+                        }
+                    })
+                    .to_string();
+
+                    write.lock().await.send(Message::Text(identify)).await?;
                 }
 
-                let interval_ms = payload["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
-                let write_hb = Arc::clone(&write);
-                let seq_hb = Arc::clone(&seq);
+                // Opcode 1: Server yêu cầu gửi Heartbeat ngay lập tức
+                Some(1) => {
+                    let current_seq = *seq.lock().await;
+                    let hb = json!({ "op": 1, "d": current_seq }).to_string();
+                    write.lock().await.send(Message::Text(hb)).await?;
+                }
 
-                hb_task = Some(tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-                    loop {
-                        ticker.tick().await;
-                        let current_seq = *seq_hb.lock().await;
-                        let hb = json!({ "op": 1, "d": current_seq }).to_string();
-                        if write_hb.lock().await.send(Message::Text(hb)).await.is_err() {
-                            break;
+                // Opcode 0: Dispatch Event
+                Some(0) => {
+                    let event = payload["t"].as_str().unwrap_or("");
+                    if event == "READY" {
+                        *backoff_secs = 5;
+                        let tag = payload["d"]["user"]["username"].as_str().unwrap_or("Unknown");
+                        let uid = payload["d"]["user"]["id"].as_str().unwrap_or("");
+                        let sid = payload["d"]["session_id"].as_str().unwrap_or("");
+                        if !uid.is_empty() {
+                            my_user_id = Some(uid.to_string());
                         }
-                    }
-                }));
-
-                let identify = json!({
-                    "op": 2,
-                    "d": {
-                        "token": cfg.token,
-                        "properties": {
-                            "os": "linux",
-                            "browser": "Discord Client",
-                            "device": "desktop"
+                        if !sid.is_empty() {
+                            my_session_id = Some(sid.to_string());
                         }
-                    }
-                })
-                .to_string();
+                        rejoin_at = None;
+                        println!("[Acc #{}] Đã đăng nhập: {} (ID: {})", cfg.index, tag, uid);
 
-                write.lock().await.send(Message::Text(identify)).await?;
-            }
+                        send_voice_state(&write, cfg).await?;
+                        println!(
+                            "[Acc #{}] Đã gửi yêu cầu vào kênh voice {} (Server: {})",
+                            cfg.index, cfg.channel_id, cfg.guild_id
+                        );
+                    } else if event == "VOICE_STATE_UPDATE" {
+                        let data = &payload["d"];
+                        let guild_id = data["guild_id"].as_str().unwrap_or("");
+                        if guild_id != cfg.guild_id {
+                            continue;
+                        }
+                        let event_uid = data["user_id"].as_str().unwrap_or("");
+                        if my_user_id.as_deref() != Some(event_uid) {
+                            continue;
+                        }
+                        // Bỏ qua VOICE_STATE_UPDATE cũ từ phiên (session_id) khác.
+                        let event_sid = data["session_id"].as_str().unwrap_or("");
+                        if let Some(ref sid) = my_session_id {
+                            if !event_sid.is_empty() && event_sid != sid {
+                                continue;
+                            }
+                        }
 
-            // Opcode 1: Server yêu cầu gửi Heartbeat ngay lập tức
-            Some(1) => {
-                let current_seq = *seq.lock().await;
-                let hb = json!({ "op": 1, "d": current_seq }).to_string();
-                write.lock().await.send(Message::Text(hb)).await?;
-            }
-
-            // Opcode 0: Dispatch Event
-            Some(0) => {
-                let event = payload["t"].as_str().unwrap_or("");
-                if event == "READY" {
-                    *backoff_secs = 5;
-                    let tag = payload["d"]["user"]["username"].as_str().unwrap_or("Unknown");
-                    let uid = payload["d"]["user"]["id"].as_str().unwrap_or("");
-                    if !uid.is_empty() {
-                        my_user_id = Some(uid.to_string());
-                    }
-                    println!("[Acc #{}] Đã đăng nhập: {} (ID: {})", cfg.index, tag, uid);
-
-                    send_voice_state(&write, cfg).await?;
-                    println!(
-                        "[Acc #{}] Đã gửi yêu cầu vào kênh voice {} (Server: {})",
-                        cfg.index, cfg.channel_id, cfg.guild_id
-                    );
-                } else if event == "VOICE_STATE_UPDATE" {
-                    let event_uid = payload["d"]["user_id"].as_str().unwrap_or("");
-                    let ch = &payload["d"]["channel_id"];
-                    if let Some(ref self_id) = my_user_id {
-                        if event_uid == self_id && ch.is_null() {
-                            println!("[Acc #{}] Bị rời khỏi kênh voice, tự động vào lại sau 3s...", cfg.index);
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            send_voice_state(&write, cfg).await?;
+                        let ch = data["channel_id"].as_str();
+                        if ch == Some(cfg.channel_id.as_str()) {
+                            rejoin_at = None;
+                        } else {
+                            let reason = if ch.is_none() {
+                                "bị rời khỏi kênh voice"
+                            } else {
+                                "bị chuyển sang kênh khác"
+                            };
+                            println!(
+                                "[Acc #{}] {} ({:?}), tự động vào lại sau {}s...",
+                                cfg.index,
+                                reason,
+                                ch,
+                                REJOIN_DELAY.as_secs()
+                            );
+                            rejoin_at = Some(Instant::now() + REJOIN_DELAY);
                         }
                     }
                 }
-            }
 
-            // Opcode 7 (Reconnect) hoặc Opcode 9 (Invalid Session)
-            Some(7) | Some(9) => {
-                println!("[Acc #{}] Nhận tín hiệu yêu cầu kết nối lại từ Discord.", cfg.index);
-                break;
+                // Opcode 7 (Reconnect) hoặc Opcode 9 (Invalid Session)
+                Some(7) | Some(9) => {
+                    println!("[Acc #{}] Nhận tín hiệu yêu cầu kết nối lại từ Discord.", cfg.index);
+                    break;
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
     }
+    .await;
 
     if let Some(handle) = hb_task.take() {
         handle.abort();
     }
 
-    Ok(())
+    res
 }
 
 async fn send_voice_state<S>(
