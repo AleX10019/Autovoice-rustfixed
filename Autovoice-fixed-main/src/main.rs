@@ -1,10 +1,23 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+const DEFAULT_WATCH_USER_IDS: &str = "788341457467211776";
+const WATCH_USER_ID_VARS: [&str; 3] = ["WATCH_USER_IDS", "TARGET_USER_IDS", "TARGET_USER_ID"];
+
+const SETTLE: Duration = Duration::from_secs(2);
 const REJOIN_DELAY: Duration = Duration::from_secs(3);
+const RETRY_DELAY: Duration = Duration::from_secs(10);
+const WATCH_SPACING: Duration = Duration::from_millis(750);
+const MAX_ATTEMPTS: u32 = 3;
+const MAX_UNAUTHORIZED: u32 = 2;
 
 #[derive(Clone)]
 struct AccountConfig {
@@ -15,6 +28,69 @@ struct AccountConfig {
     self_mute: bool,
     self_deaf: bool,
     self_video: bool,
+    watch_user_ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct StreamState {
+    target_streaming: bool,
+    is_watching: bool,
+    confirmed: bool,
+    attempts: u32,
+    unauthorized: u32,
+    gave_up: bool,
+    retry_at: Option<Instant>,
+}
+
+impl StreamState {
+    fn reset(&mut self) {
+        *self = StreamState {
+            target_streaming: self.target_streaming,
+            ..StreamState::default()
+        };
+    }
+
+    fn confirm(&mut self) {
+        self.confirmed = true;
+        self.attempts = 0;
+        self.unauthorized = 0;
+        self.retry_at = None;
+    }
+
+    fn give_up(&mut self) {
+        self.is_watching = false;
+        self.confirmed = false;
+        self.gave_up = true;
+        self.retry_at = None;
+    }
+}
+
+fn parse_user_ids(raw: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+fn load_watch_user_ids() -> Vec<String> {
+    WATCH_USER_ID_VARS
+        .iter()
+        .filter_map(|key| env::var(key).ok())
+        .map(|raw| parse_user_ids(&raw))
+        .find(|ids| !ids.is_empty())
+        .unwrap_or_else(|| parse_user_ids(DEFAULT_WATCH_USER_IDS))
+}
+
+fn stream_key(cfg: &AccountConfig, user_id: &str) -> String {
+    format!("guild:{}:{}:{}", cfg.guild_id, cfg.channel_id, user_id)
+}
+
+/// Opcode 20 = STREAM_WATCH, opcode 19 = STREAM_DELETE (người xem rời stream).
+fn stream_payload(cfg: &AccountConfig, op: u8, user_id: &str) -> String {
+    json!({ "op": op, "d": { "stream_key": stream_key(cfg, user_id) } }).to_string()
 }
 
 fn parse_bool_env(key: &str, default: bool) -> bool {
@@ -28,6 +104,7 @@ fn load_configs() -> Vec<AccountConfig> {
     let self_mute = parse_bool_env("SELF_MUTE", true);
     let self_deaf = parse_bool_env("SELF_DEAF", true);
     let self_video = parse_bool_env("SELF_VIDEO", false);
+    let watch_user_ids = load_watch_user_ids();
 
     // Hỗ trợ cấu hình nhiều tài khoản phân tách bằng dấu phẩy (DISCORD_TOKENS, GUILD_IDS, VOICE_CHANNEL_IDS)
     if let (Ok(tokens), Ok(guilds), Ok(channels)) = (
@@ -53,6 +130,7 @@ fn load_configs() -> Vec<AccountConfig> {
                     self_mute,
                     self_deaf,
                     self_video,
+                    watch_user_ids: watch_user_ids.clone(),
                 })
                 .collect();
         }
@@ -71,6 +149,7 @@ fn load_configs() -> Vec<AccountConfig> {
         self_mute,
         self_deaf,
         self_video,
+        watch_user_ids,
     }]
 }
 
@@ -82,6 +161,11 @@ async fn main() {
 
     let mut handles = Vec::new();
     for cfg in configs {
+        println!(
+            "[Acc #{}] Tự xem stream của user_id: {}",
+            cfg.index,
+            cfg.watch_user_ids.join(", ")
+        );
         handles.push(tokio::spawn(async move {
             let mut backoff_secs = 5u64;
             loop {
@@ -102,6 +186,58 @@ async fn main() {
     }
 }
 
+fn snapshot_streams(
+    cfg: &AccountConfig,
+    data: &Value,
+    my_id: &str,
+    streams: &mut HashMap<String, StreamState>,
+    pending_stops: &mut VecDeque<String>,
+) {
+    for guild in data["guilds"].as_array().into_iter().flatten() {
+        if guild["id"].as_str() != Some(cfg.guild_id.as_str()) {
+            continue;
+        }
+        for state in guild["voice_states"].as_array().into_iter().flatten() {
+            update_target_stream(cfg, state, my_id, streams, pending_stops);
+        }
+    }
+}
+
+fn update_target_stream(
+    cfg: &AccountConfig,
+    data: &Value,
+    my_id: &str,
+    streams: &mut HashMap<String, StreamState>,
+    pending_stops: &mut VecDeque<String>,
+) {
+    let Some(user_id) = data["user_id"].as_str() else {
+        return;
+    };
+    if user_id == my_id || !cfg.watch_user_ids.iter().any(|id| id == user_id) {
+        return;
+    }
+    let streaming = data["channel_id"].as_str() == Some(cfg.channel_id.as_str())
+        && data["self_stream"].as_bool().unwrap_or(false);
+    let stream = streams.entry(user_id.to_string()).or_default();
+    stream.target_streaming = streaming;
+    if !streaming {
+        if stream.is_watching {
+            pending_stops.push_back(user_id.to_string());
+        }
+        stream.reset();
+    }
+}
+
+fn reset_streams(
+    streams: &mut HashMap<String, StreamState>,
+    pending_stops: &mut VecDeque<String>,
+    next_watch_at: &mut Option<Instant>,
+) {
+    streams.values_mut().for_each(StreamState::reset);
+    pending_stops.clear();
+    *next_watch_at = None;
+}
+
 async fn run_gateway(
     cfg: &AccountConfig,
     backoff_secs: &mut u64,
@@ -112,9 +248,17 @@ async fn run_gateway(
     let write = Arc::new(Mutex::new(write));
     let seq = Arc::new(Mutex::new(None::<u64>));
     let mut hb_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut my_user_id: Option<String> = None;
-    let mut my_session_id: Option<String> = None;
+
+    let mut my_user_id = String::new();
+    let mut my_session_id = String::new();
+    let mut in_channel = false;
+    let mut has_server = false;
+    let mut voice_ready_at: Option<Instant> = None;
     let mut rejoin_at: Option<Instant> = None;
+
+    let mut streams: HashMap<String, StreamState> = HashMap::new();
+    let mut pending_stops: VecDeque<String> = VecDeque::new();
+    let mut next_watch_at: Option<Instant> = None;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_message = Instant::now();
@@ -128,17 +272,63 @@ async fn run_gateway(
                     None => break,
                 },
                 _ = tick.tick() => {
+                    let now = Instant::now();
                     if last_message.elapsed() > silence_limit {
                         println!("[Acc #{}] Gateway không phản hồi, kết nối lại.", cfg.index);
                         break;
                     }
-                    if rejoin_at.is_some_and(|at| Instant::now() >= at) {
+                    if rejoin_at.is_some_and(|at| now >= at) {
                         rejoin_at = None;
                         send_voice_state(&write, cfg).await?;
                         println!(
                             "[Acc #{}] Đã gửi lại yêu cầu vào kênh voice {} (Server: {})",
                             cfg.index, cfg.channel_id, cfg.guild_id
                         );
+                    } else if let Some(user_id) = pending_stops.pop_front() {
+                        println!("[Acc #{}] Ngừng xem, gửi STREAM_DELETE tới user_id: {user_id}", cfg.index);
+                        write
+                            .lock()
+                            .await
+                            .send(Message::Text(stream_payload(cfg, 19, &user_id)))
+                            .await?;
+                    } else if voice_ready_at.is_some_and(|at| now >= at)
+                        && !next_watch_at.is_some_and(|at| now < at)
+                    {
+                        for user_id in &cfg.watch_user_ids {
+                            let Some(stream) = streams.get_mut(user_id) else {
+                                continue;
+                            };
+                            if !stream.target_streaming || stream.gave_up {
+                                continue;
+                            }
+                            let label = if !stream.is_watching {
+                                stream.is_watching = true;
+                                stream.attempts = 1;
+                                stream.retry_at = Some(now + RETRY_DELAY);
+                                "Bắt đầu xem, gửi STREAM_WATCH tới"
+                            } else if stream.confirmed || !stream.retry_at.is_some_and(|at| now >= at) {
+                                continue;
+                            } else if stream.attempts >= MAX_ATTEMPTS {
+                                println!(
+                                    "[Acc #{}] Gửi STREAM_WATCH {MAX_ATTEMPTS} lần không được xác nhận, dừng retry xem stream của user_id: {user_id}",
+                                    cfg.index
+                                );
+                                stream.give_up();
+                                continue;
+                            } else {
+                                stream.attempts += 1;
+                                stream.retry_at = Some(now + RETRY_DELAY * stream.attempts);
+                                "Chưa được xác nhận, gửi lại STREAM_WATCH tới"
+                            };
+                            next_watch_at = Some(now + WATCH_SPACING);
+                            println!("[Acc #{}] {label} user_id: {user_id}", cfg.index);
+                            write
+                                .lock()
+                                .await
+                                .send(Message::Text(stream_payload(cfg, 20, user_id)))
+                                .await?;
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -217,62 +407,135 @@ async fn run_gateway(
 
                 // Opcode 0: Dispatch Event
                 Some(0) => {
+                    let now = Instant::now();
                     let event = payload["t"].as_str().unwrap_or("");
-                    if event == "READY" {
-                        *backoff_secs = 5;
-                        let tag = payload["d"]["user"]["username"].as_str().unwrap_or("Unknown");
-                        let uid = payload["d"]["user"]["id"].as_str().unwrap_or("");
-                        let sid = payload["d"]["session_id"].as_str().unwrap_or("");
-                        if !uid.is_empty() {
-                            my_user_id = Some(uid.to_string());
-                        }
-                        if !sid.is_empty() {
-                            my_session_id = Some(sid.to_string());
-                        }
-                        rejoin_at = None;
-                        println!("[Acc #{}] Đã đăng nhập: {} (ID: {})", cfg.index, tag, uid);
+                    match event {
+                        "READY" => {
+                            *backoff_secs = 5;
+                            let tag = payload["d"]["user"]["username"].as_str().unwrap_or("Unknown");
+                            my_user_id = payload["d"]["user"]["id"].as_str().unwrap_or("").to_string();
+                            my_session_id = payload["d"]["session_id"].as_str().unwrap_or("").to_string();
+                            rejoin_at = None;
+                            snapshot_streams(cfg, &payload["d"], &my_user_id, &mut streams, &mut pending_stops);
+                            println!("[Acc #{}] Đã đăng nhập: {} (ID: {})", cfg.index, tag, my_user_id);
 
-                        send_voice_state(&write, cfg).await?;
-                        println!(
-                            "[Acc #{}] Đã gửi yêu cầu vào kênh voice {} (Server: {})",
-                            cfg.index, cfg.channel_id, cfg.guild_id
-                        );
-                    } else if event == "VOICE_STATE_UPDATE" {
-                        let data = &payload["d"];
-                        let guild_id = data["guild_id"].as_str().unwrap_or("");
-                        if guild_id != cfg.guild_id {
-                            continue;
+                            send_voice_state(&write, cfg).await?;
+                            println!(
+                                "[Acc #{}] Đã gửi yêu cầu vào kênh voice {} (Server: {})",
+                                cfg.index, cfg.channel_id, cfg.guild_id
+                            );
                         }
-                        let event_uid = data["user_id"].as_str().unwrap_or("");
-                        if my_user_id.as_deref() != Some(event_uid) {
-                            continue;
+                        "READY_SUPPLEMENTAL" => {
+                            snapshot_streams(cfg, &payload["d"], &my_user_id, &mut streams, &mut pending_stops);
                         }
-                        // Bỏ qua VOICE_STATE_UPDATE cũ từ phiên (session_id) khác.
-                        let event_sid = data["session_id"].as_str().unwrap_or("");
-                        if let Some(ref sid) = my_session_id {
-                            if !event_sid.is_empty() && event_sid != sid {
+                        "VOICE_STATE_UPDATE" => {
+                            let data = &payload["d"];
+                            if data["guild_id"].as_str() != Some(cfg.guild_id.as_str()) {
                                 continue;
                             }
-                        }
-
-                        let ch = data["channel_id"].as_str();
-                        if ch == Some(cfg.channel_id.as_str()) {
-                            rejoin_at = None;
-                        } else {
-                            let reason = if ch.is_none() {
-                                "bị rời khỏi kênh voice"
+                            let event_uid = data["user_id"].as_str().unwrap_or("");
+                            if event_uid != my_user_id {
+                                update_target_stream(cfg, data, &my_user_id, &mut streams, &mut pending_stops);
+                                continue;
+                            }
+                            let event_sid = data["session_id"].as_str().unwrap_or("");
+                            if !my_session_id.is_empty() && !event_sid.is_empty() && event_sid != my_session_id {
+                                continue;
+                            }
+                            let ch = data["channel_id"].as_str();
+                            if ch == Some(cfg.channel_id.as_str()) {
+                                rejoin_at = None;
+                                in_channel = true;
+                                if has_server {
+                                    voice_ready_at.get_or_insert(now + SETTLE);
+                                }
                             } else {
-                                "bị chuyển sang kênh khác"
-                            };
-                            println!(
-                                "[Acc #{}] {} ({:?}), tự động vào lại sau {}s...",
-                                cfg.index,
-                                reason,
-                                ch,
-                                REJOIN_DELAY.as_secs()
-                            );
-                            rejoin_at = Some(Instant::now() + REJOIN_DELAY);
+                                in_channel = false;
+                                has_server = false;
+                                voice_ready_at = None;
+                                reset_streams(&mut streams, &mut pending_stops, &mut next_watch_at);
+                                let reason = if ch.is_none() {
+                                    "bị rời khỏi kênh voice"
+                                } else {
+                                    "bị chuyển sang kênh khác"
+                                };
+                                println!(
+                                    "[Acc #{}] {} ({:?}), tự động vào lại sau {}s...",
+                                    cfg.index,
+                                    reason,
+                                    ch,
+                                    REJOIN_DELAY.as_secs()
+                                );
+                                rejoin_at = Some(now + REJOIN_DELAY);
+                            }
                         }
+                        "VOICE_SERVER_UPDATE" => {
+                            let data = &payload["d"];
+                            if data["guild_id"].as_str() != Some(cfg.guild_id.as_str()) {
+                                continue;
+                            }
+                            has_server = data["endpoint"].as_str().is_some();
+                            voice_ready_at = None;
+                            reset_streams(&mut streams, &mut pending_stops, &mut next_watch_at);
+                            if in_channel && has_server {
+                                voice_ready_at.get_or_insert(now + SETTLE);
+                            }
+                        }
+                        "STREAM_CREATE" | "STREAM_UPDATE" | "STREAM_DELETE" => {
+                            let data = &payload["d"];
+                            let key = data["stream_key"].as_str();
+                            let Some(user_id) = cfg
+                                .watch_user_ids
+                                .iter()
+                                .find(|id| key == Some(stream_key(cfg, id).as_str()))
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            if !streams.get(&user_id).is_some_and(|s| s.is_watching) {
+                                continue;
+                            }
+                            let Some(stream) = streams.get_mut(&user_id) else {
+                                continue;
+                            };
+                            let listed = data["viewer_ids"]
+                                .as_array()
+                                .map(|ids| ids.iter().any(|id| id.as_str() == Some(my_user_id.as_str())));
+
+                            if event == "STREAM_DELETE" {
+                                let reason = data["reason"].as_str().unwrap_or("không rõ");
+                                println!(
+                                    "[Acc #{}] Discord đóng stream của user_id: {user_id}, lý do: {reason}",
+                                    cfg.index
+                                );
+                                if reason == "unauthorized" {
+                                    stream.unauthorized += 1;
+                                    if stream.unauthorized >= MAX_UNAUTHORIZED {
+                                        println!(
+                                            "[Acc #{}] Dừng retry do unauthorized {MAX_UNAUTHORIZED} lần liên tiếp của user_id: {user_id}",
+                                            cfg.index
+                                        );
+                                        stream.give_up();
+                                        continue;
+                                    }
+                                }
+                                stream.confirmed = false;
+                                stream.retry_at = Some(now + RETRY_DELAY);
+                            } else if event == "STREAM_CREATE" || listed == Some(true) {
+                                if !stream.confirmed {
+                                    println!("[Acc #{}] Đang xem stream của user_id: {user_id}", cfg.index);
+                                }
+                                stream.confirm();
+                            } else if listed == Some(false) && stream.confirmed {
+                                println!(
+                                    "[Acc #{}] Không còn trong danh sách người xem của user_id: {user_id}, sẽ gửi lại",
+                                    cfg.index
+                                );
+                                stream.confirmed = false;
+                                stream.retry_at = Some(now + RETRY_DELAY);
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
